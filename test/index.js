@@ -831,6 +831,8 @@ test('maxBody settles when a timeout cuts a compressed body still inflating', as
     }, 20)
   })
 
+  const firstBytes = Buffer.concat([Buffer.from('a'), Buffer.alloc(1023)])
+
   // A timeout that loses the race to zlib meets `maxBody` with bytes, as any
   // request would, so a few attempts make sure some of them drain as text.
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -845,5 +847,6 @@ test('maxBody settles when a timeout cuts a compressed body still inflating', as
       3000
     )
     t.is(res.statusCode, 200)
+    if (res.body !== undefined) t.deepEqual(res.body, firstBytes)
   }
 })
