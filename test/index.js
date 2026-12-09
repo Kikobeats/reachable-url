@@ -1,8 +1,9 @@
 'use strict'
 
-const { createServer } = require('http')
+const { Agent, createServer } = require('http')
 const { URL } = require('url')
 const { promisify } = require('util')
+const { createGzip } = require('zlib')
 
 const { default: listen } = require('async-listen')
 const test = require('ava').default
@@ -797,4 +798,52 @@ test('an empty errorCodes list is not retried', async t => {
   )
 
   t.is(retries, 0)
+})
+
+const STALL_TIMEOUT = 100
+
+// Holding the event loop past the timeout while the parser has not yet fed the
+// burst to zlib makes the timeout fire before any of it is inflated.
+class StallingAgent extends Agent {
+  createConnection (...args) {
+    const socket = super.createConnection(...args)
+    let stalled = false
+    socket.on('data', chunk => {
+      if (stalled || chunk.length < 1024) return
+      stalled = true
+      const until = Date.now() + STALL_TIMEOUT * 2
+      while (Date.now() < until);
+    })
+    return socket
+  }
+}
+
+test('maxBody settles when a timeout cuts a compressed body still inflating', async t => {
+  const url = await createTestServer(t, (req, res) => {
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-encoding': 'gzip' })
+    const gzip = createGzip()
+    gzip.pipe(res)
+    gzip.write('a')
+    gzip.flush()
+    setTimeout(() => {
+      gzip.write(Buffer.alloc(16 * 1024 * 1024))
+      gzip.flush()
+    }, 20)
+  })
+
+  // A timeout that loses the race to zlib meets `maxBody` with bytes, as any
+  // request would, so a few attempts make sure some of them drain as text.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const res = await settlesWithin(
+      reachableUrl(url, {
+        agent: { http: new StallingAgent() },
+        decompress: true,
+        maxBody: 1024,
+        retry: 0,
+        timeout: { request: STALL_TIMEOUT }
+      }),
+      3000
+    )
+    t.is(res.statusCode, 200)
+  }
 })

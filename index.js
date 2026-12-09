@@ -132,6 +132,10 @@ const keepFirstBytes = (req, res, maxBody) => {
   let read = 0
   // The cancel is not immediate, so chunks already in flight keep arriving.
   const onData = chunk => {
+    // On an error got calls `setEncoding` on the response and drains it, so the
+    // rest of a decompressing body arrives as text. The request is failing, and
+    // `Buffer.concat` would throw inside got's drain, leaving it never settled.
+    if (typeof chunk === 'string') return res.off('data', onData)
     chunks.push(chunk)
     if ((read += chunk.length) < maxBody) return
     res.off('data', onData)
