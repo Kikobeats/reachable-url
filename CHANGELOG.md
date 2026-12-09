@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### 2.1.11 (2026-12-09)
+
+
+### Bug Fixes
+
+* stop collecting maxBody once got drains the body as text ([#91](https://github.com/Kikobeats/reachable-url/issues/91)) ([d0fd0da](https://github.com/Kikobeats/reachable-url/commit/d0fd0da02334e10077e6cde1a9beb0926077bb6d))
+
 ### 2.1.10 (2026-11-09)
 
 
