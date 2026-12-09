@@ -132,6 +132,7 @@ const keepFirstBytes = (req, res, maxBody) => {
   let read = 0
   // The cancel is not immediate, so chunks already in flight keep arriving.
   const onData = chunk => {
+    if (!Buffer.isBuffer(chunk)) return
     chunks.push(chunk)
     if ((read += chunk.length) < maxBody) return
     res.off('data', onData)
