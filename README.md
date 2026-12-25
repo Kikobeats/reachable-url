@@ -33,7 +33,7 @@ The target URL to be resolved.
 
 #### options
 
-Same as [got 16 options](https://github.com/sindresorhus/got#documentation). `timeout` and `retry` also accept a number, for `timeout.request` and `retry.limit`. An option got does not know resolves as a `404`, so check the names when upgrading. `body` is always a `Buffer`, so `responseType` and `resolveBodyOnly` have no effect. `rawBody` is only set when the whole body was asked for, by `cache`, `maxBody: Infinity` or `hooks.afterResponse`. A stream or iterator request body can be sent once, so it is only retried when a `beforeRetry` hook sets a new one.
+Same as [got 16 options](https://github.com/sindresorhus/got#documentation). `timeout` and `retry` also accept a number, for `timeout.request` and `retry.limit`. An option got does not know resolves as a `404`, so check the names when upgrading. `body` is read as a `Buffer`, so `responseType` and `resolveBodyOnly` have no effect. `rawBody` is only set when the whole body was asked for, by `cache`, `maxBody: Infinity` or `hooks.afterResponse`. A stream or iterator request body can be sent once, so it is only retried when a `beforeRetry` hook sets a new one.
 
 Plus:
 
