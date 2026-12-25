@@ -42,9 +42,6 @@ const willRetry = res => {
   )
 }
 
-// A NaN limit makes `Math.min` return NaN, and no `retry-after` is longer than NaN.
-const numericTimeout = limit => typeof limit === 'number' && !Number.isNaN(limit)
-
 const toTimeout = timeout => {
   if (typeof timeout === 'number') timeout = { request: timeout }
   if (typeof timeout !== 'object' || timeout === null) return timeout ?? undefined
@@ -54,7 +51,7 @@ const toTimeout = timeout => {
 // got caps `retry-after` at the `request` timeout, and does not cap it without
 // one: a 503 with `retry-after: 3600` would sleep an hour.
 const retryAfterLimit = timeout => {
-  const limits = [timeout?.request, timeout?.connect].filter(numericTimeout)
+  const limits = [timeout?.request, timeout?.connect].filter(limit => typeof limit === 'number')
   return limits.length === 0 ? 0 : Math.min(...limits)
 }
 
@@ -73,11 +70,6 @@ const toGotOptions = opts => {
 // Asking for a range while wanting more of the body than it holds is
 // contradictory: a server honoring it would answer with that one byte.
 const withoutRange = opts => ({ ...opts, headers: { ...opts.headers, Range: undefined } })
-
-const stampTotal = res => {
-  // `phases.total` is filled on `end`, which a cut download never emits.
-  res.timings.phases.total = Date.now() - res.timings.start
-}
 
 // A cache entry is written on `end`, `maxBody: Infinity` asked for the entity,
 // and got runs `afterResponse` hooks over a body it has read, so none can be cut.
@@ -117,8 +109,7 @@ const probe = (url, opts, maxBody, onRedirect) =>
       let read = 0
 
       const settle = body => {
-        if (body !== undefined) response.body = body
-        else stampTotal(response)
+        response.body = body
         resolve(response)
         stream.destroy()
       }
@@ -149,7 +140,7 @@ const probe = (url, opts, maxBody, onRedirect) =>
     }
 
     attempt(got.stream(url, { ...opts, throwHttpErrors: false }))
-  }).catch(() => undefined)
+  })
 
 // The count reaches `Buffer.concat` inside a stream callback, where a throw is
 // uncatchable, so a value it cannot take is refused before the socket opens.
@@ -171,9 +162,11 @@ const reachableUrl = async (url, { maxBody = 0, ...opts } = {}) => {
     redirectStatusCodes.push(res.statusCode)
   }
 
-  const response = needsWholeBody(opts, maxBody)
-    ? await download(url, requestOpts, onRedirect)
-    : await probe(url, requestOpts, maxBody, onRedirect)
+  const request = needsWholeBody(opts, maxBody)
+    ? download(url, requestOpts, onRedirect)
+    : probe(url, requestOpts, maxBody, onRedirect)
+  // got throws on options it cannot take, which resolves as not found.
+  const response = await request.catch(() => undefined)
 
   const resolvedResponse = toResponse(response)
 

@@ -6,7 +6,7 @@ const { setTimeout: setTimeoutAsync } = require('timers/promises')
 const { Readable } = require('stream')
 const { URL } = require('url')
 const { promisify } = require('util')
-const { createGzip } = require('zlib')
+const { createGzip, gzipSync, gunzipSync } = require('zlib')
 
 const { default: listen } = require('async-listen')
 const test = require('ava').default
@@ -630,6 +630,58 @@ for (const body of [{ foo: 'bar' }, 'héllo']) {
     t.is(res.body, body)
   })
 }
+
+for (const maxBody of [0, Infinity]) {
+  test(`an option got throws on resolves as not found with maxBody ${maxBody}`, async t => {
+    const res = await reachableUrl('https://example.com', { url: 'https://example.com', maxBody })
+
+    t.is(res.statusCode, 404)
+  })
+}
+
+for (const maxBody of [0, 1024]) {
+  test(`a cut download is timed with maxBody ${maxBody}`, async t => {
+    const { url } = await createEndlessServer(t)
+
+    const res = await reachableUrl(url, { maxBody })
+
+    t.true(res.timings.phases.total >= 0)
+  })
+}
+
+test('maxBody Infinity keeps the body of a retry that is declined', async t => {
+  const url = await createTestServer(t, (req, res) =>
+    res.writeHead(503, { 'retry-after': '3600' }).end('unavailable')
+  )
+
+  const res = await reachableUrl(url, { maxBody: Infinity, timeout: 3000 })
+
+  t.is(res.statusCode, 503)
+  t.is(res.body.toString(), 'unavailable')
+})
+
+test('a whole download records its redirects', async t => {
+  const url = await createTestServer(t, (req, res) => {
+    if (req.url === '/') return res.writeHead(302, { location: '/final' }).end()
+    sendPayload(res)
+  })
+
+  const res = await reachableUrl(url, { cache: new Map() })
+
+  t.deepEqual(res.redirectStatusCodes, [302])
+  t.is(res.redirectUrls.length, 1)
+})
+
+test('a compressed body is kept as sent', async t => {
+  const url = await createTestServer(t, (req, res) => {
+    res.writeHead(200, { 'content-encoding': 'gzip' })
+    res.end(gzipSync('hello'))
+  })
+
+  const res = await reachableUrl(url, { maxBody: Infinity })
+
+  t.is(gunzipSync(res.body).toString(), 'hello')
+})
 
 test('a null timeout is no timeout', async t => {
   const url = await createTestServer(t, (req, res) => sendPayload(res))
