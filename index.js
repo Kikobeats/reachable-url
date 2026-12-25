@@ -141,7 +141,13 @@ const probe = (url, opts, maxBody, onRedirect) =>
       stream.on('error', error => resolve(response ?? error.response))
     }
 
-    attempt(got.stream(url, { ...opts, throwHttpErrors: false }))
+    const stream = got.stream(url, { ...opts, throwHttpErrors: false })
+    // got has run the `init` hooks by now, and they can add what needs the whole body.
+    if (stream.options && needsWholeBody(stream.options, maxBody)) {
+      stream.destroy()
+      return resolve(download(url, opts, onRedirect))
+    }
+    attempt(stream)
   })
 
 // The count reaches `Buffer.concat` inside a stream callback, where a throw is

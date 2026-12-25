@@ -33,7 +33,7 @@ The target URL to be resolved.
 
 #### options
 
-Same as [got 16 options](https://github.com/sindresorhus/got#documentation). `timeout` and `retry` also accept a number, for `timeout.request` and `retry.limit`. An option got does not know resolves as a `404`, so check the names when upgrading. `body` is read as a `Buffer`, so `responseType` and `resolveBodyOnly` have no effect. `rawBody` is only set when the whole body was asked for, by `cache`, `maxBody: Infinity` or `hooks.afterResponse`. A stream or iterator request body can be sent once, so it is only retried when a `beforeRetry` hook sets a new one.
+Same as [got 16 options](https://github.com/sindresorhus/got#documentation). `timeout` and `retry` also accept a number, for `timeout.request` and `retry.limit`. An option got does not know resolves as a `404`, so check the names when upgrading. Downloaded bytes come as a `Buffer`, so `responseType` and `resolveBodyOnly` have no effect. `body` is `undefined` when none was downloaded, and whatever an `afterResponse` hook sets is kept. `rawBody` is only set when the whole body was asked for, by `cache`, `maxBody: Infinity` or `hooks.afterResponse`. A stream or iterator request body can be sent once, so it is only retried when a `beforeRetry` hook sets a new one.
 
 Plus:
 
@@ -67,7 +67,7 @@ const response = await reachableUrl('https://example.com/video.mp4', { cache })
 response.body // => the whole entity, so it can be cached
 ```
 
-`hooks.afterResponse` keeps the whole body as well, since the hooks receive a response that has been read.
+`hooks.afterResponse` keeps the whole body as well, since the hooks receive a response that has been read. An `init` hook that adds `cache` or `afterResponse` counts too, and runs twice for that request.
 
 #### returns
 

@@ -751,6 +751,84 @@ for (const maxBody of [0, Infinity]) {
   }
 }
 
+for (const maxBody of [0, 1024]) {
+  test(`cache added by init keeps the whole body with maxBody ${maxBody}`, async t => {
+    const url = await createTestServer(t, (req, res) => sendPayload(res))
+    const cache = new Map()
+
+    const res = await reachableUrl(url, {
+      maxBody,
+      hooks: {
+        init: [
+          options => {
+            options.cache = cache
+          }
+        ]
+      }
+    })
+
+    t.is(res.body.length, LARGE_PAYLOAD.length)
+  })
+
+  test(`an afterResponse hook added by init runs with maxBody ${maxBody}`, async t => {
+    const url = await createTestServer(t, (req, res) => sendPayload(res))
+    let seen
+
+    await reachableUrl(url, {
+      maxBody,
+      hooks: {
+        init: [
+          options => {
+            options.hooks = {
+              ...options.hooks,
+              afterResponse: [
+                response => {
+                  seen = response.body.length
+                  return response
+                }
+              ]
+            }
+          }
+        ]
+      }
+    })
+
+    t.is(seen, LARGE_PAYLOAD.length)
+  })
+}
+
+test('a fresh iterator set before a retry is not replayed on the next one', async t => {
+  const received = []
+  const url = await createTestServer(t, (req, res) => {
+    let body = ''
+    req.on('data', chunk => (body += chunk))
+    req.on('end', () => {
+      received.push(body)
+      res.writeHead(503).end()
+    })
+  })
+  let replaced = false
+
+  const res = await reachableUrl(url, {
+    method: 'POST',
+    timeout: 3000,
+    retry: { methods: ['POST'], limit: 3 },
+    body: ['first'].values(),
+    hooks: {
+      beforeRetry: [
+        ({ options }) => {
+          if (replaced) return
+          replaced = true
+          options.body = ['second'].values()
+        }
+      ]
+    }
+  })
+
+  t.is(res.statusCode, 503)
+  t.deepEqual(received, ['first', 'second'])
+})
+
 test('a null timeout is no timeout', async t => {
   const url = await createTestServer(t, (req, res) => sendPayload(res))
 
