@@ -76,7 +76,6 @@ const withoutRange = opts => ({ ...opts, headers: { ...opts.headers, Range: unde
 const needsWholeBody = ({ cache, hooks }, maxBody) =>
   Boolean(cache) || maxBody === Infinity || Boolean(hooks?.afterResponse?.length)
 
-// An `afterResponse` hook can set any body, so only the bytes got read are wrapped.
 const toBuffer = body =>
   body instanceof Uint8Array ? Buffer.from(body.buffer, body.byteOffset, body.byteLength) : body
 
