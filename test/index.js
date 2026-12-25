@@ -829,6 +829,35 @@ test('a fresh iterator set before a retry is not replayed on the next one', asyn
   t.deepEqual(received, ['first', 'second'])
 })
 
+test('a fresh stream set before a redirect is not replayed on a retry', async t => {
+  const received = []
+  const url = await createTestServer(t, (req, res) => {
+    let body = ''
+    req.on('data', chunk => (body += chunk))
+    req.on('end', () => {
+      received.push(body)
+      if (req.url === '/') return res.writeHead(307, { location: '/final' }).end()
+      res.writeHead(503).end()
+    })
+  })
+
+  const res = await reachableUrl(url, {
+    ...RETRIED_POST,
+    methodRewriting: false,
+    body: Readable.from(['first']),
+    hooks: {
+      beforeRedirect: [
+        options => {
+          options.body = Readable.from(['second'])
+        }
+      ]
+    }
+  })
+
+  t.is(res.statusCode, 503)
+  t.deepEqual(received, ['first', 'second'])
+})
+
 test('a null timeout is no timeout', async t => {
   const url = await createTestServer(t, (req, res) => sendPayload(res))
 

@@ -143,7 +143,7 @@ const probe = (url, opts, maxBody, onRedirect) =>
 
     const stream = got.stream(url, { ...opts, throwHttpErrors: false })
     // got has run the `init` hooks by now, and they can add what needs the whole body.
-    if (stream.options && needsWholeBody(stream.options, maxBody)) {
+    if (needsWholeBody(stream.options, maxBody)) {
       stream.destroy()
       return resolve(download(url, opts, onRedirect))
     }
