@@ -125,7 +125,7 @@ const probe = (url, opts, maxBody, onRedirect) =>
       // request that owns one, and ending it twice fails it.
       stream.on('request', () => {
         sentBody = stream.options.body
-        if (!stream.isReadonly && !stream.writableEnded) stream.end()
+        if (!stream.isReadonly) stream.end()
       })
       stream.on('redirect', onRedirect)
       stream.on('response', res => {
