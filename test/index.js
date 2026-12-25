@@ -3,6 +3,7 @@
 const { once } = require('events')
 const { Agent, createServer } = require('http')
 const { setTimeout: setTimeoutAsync } = require('timers/promises')
+const { Readable } = require('stream')
 const { URL } = require('url')
 const { promisify } = require('util')
 const { createGzip } = require('zlib')
@@ -402,6 +403,21 @@ test('abort the download on a 413 got will not retry', async t => {
 
 const MEGABYTE = 1024 * 1024
 
+const RETRIED_POST = { method: 'POST', timeout: 3000, retry: { methods: ['POST'] } }
+
+const createUnavailableOnceServer = async t => {
+  const received = []
+  const url = await createTestServer(t, (req, res) => {
+    let body = ''
+    req.on('data', chunk => (body += chunk))
+    req.on('end', () => {
+      received.push(body)
+      res.writeHead(received.length === 1 ? 503 : 200).end('ok')
+    })
+  })
+  return { url, received }
+}
+
 const createEndlessServer = async t => {
   const sent = { bytes: 0 }
   const url = await createTestServer(t, async (req, res) => {
@@ -487,6 +503,140 @@ test('a payload is sent', async t => {
 
   t.is(res.statusCode, 200)
   t.is(received, '{"foo":"bar"}')
+})
+
+for (const maxBody of [0, Infinity]) {
+  for (const [name, createBody] of [
+    ['stream', () => Readable.from(['hi'])],
+    ['web stream', () => new Blob(['hi']).stream()],
+    ['generator', () => ['hi'].values()]
+  ]) {
+    test(`a ${name} body is sent once with maxBody ${maxBody}`, async t => {
+      const { url, received } = await createUnavailableOnceServer(t)
+
+      const res = await reachableUrl(url, { ...RETRIED_POST, maxBody, body: createBody() })
+
+      t.is(res.statusCode, 503)
+      t.deepEqual(received, ['hi'])
+    })
+  }
+
+  test(`a fresh stream set before a retry is sent with maxBody ${maxBody}`, async t => {
+    const { url, received } = await createUnavailableOnceServer(t)
+
+    const res = await reachableUrl(url, {
+      ...RETRIED_POST,
+      maxBody,
+      body: Readable.from(['hi']),
+      hooks: {
+        beforeRetry: [
+          ({ options }) => {
+            options.body = Readable.from(['again'])
+          }
+        ]
+      }
+    })
+
+    t.is(res.statusCode, 200)
+    t.deepEqual(received, ['hi', 'again'])
+  })
+
+  for (const [name, options] of [
+    ['json', { json: { foo: 'bar' } }],
+    ['form', { form: { foo: 'bar' } }],
+    ['string', { body: 'x'.repeat(MEGABYTE) }],
+    ['missing', {}]
+  ]) {
+    test(`a ${name} body is sent again on a retry with maxBody ${maxBody}`, async t => {
+      const { url, received } = await createUnavailableOnceServer(t)
+
+      const res = await reachableUrl(url, { ...RETRIED_POST, ...options, maxBody })
+
+      t.is(res.statusCode, 200)
+      t.is(received.length, 2)
+      t.is(received[1], received[0])
+      t.is(received[0].length > 0, name !== 'missing')
+    })
+  }
+
+  test(`responseType and resolveBodyOnly keep a Buffer with maxBody ${maxBody}`, async t => {
+    const url = await createTestServer(t, (req, res) => res.end('{}'))
+
+    const res = await reachableUrl(url, {
+      maxBody: maxBody || 1024,
+      responseType: 'json',
+      resolveBodyOnly: true
+    })
+
+    t.is(res.statusCode, 200)
+    t.deepEqual(res.body, Buffer.from('{}'))
+  })
+}
+
+for (const [name, createOptions] of [
+  ['a cut download', () => ({})],
+  ['a whole download', () => ({ cache: new Map() })],
+  ['a hooked retry', () => ({ cache: new Map(), hooks: { beforeRetry: [() => {}] } })]
+]) {
+  test(`a retry that dies on the network keeps the status on ${name}`, async t => {
+    const ranges = []
+    const url = await createTestServer(t, (req, res) => {
+      ranges.push(req.headers.range)
+      if (ranges.length === 1) return res.writeHead(503).end('unavailable')
+      req.socket.destroy()
+    })
+
+    const res = await reachableUrl(url, createOptions())
+
+    t.is(res.statusCode, 503)
+    t.deepEqual(ranges, ['bytes=0-0', undefined])
+  })
+}
+
+test('a user beforeRetry hook runs on a whole download', async t => {
+  const url = await createTestServer(t, (req, res) => res.writeHead(503).end())
+  let retries = 0
+
+  await reachableUrl(url, { maxBody: Infinity, hooks: { beforeRetry: [() => ++retries] } })
+
+  t.is(retries, 1)
+})
+
+test('a whole download that never gets a response resolves as not found', async t => {
+  const url = await createTestServer(t, req => req.socket.destroy())
+
+  const res = await reachableUrl(url, { maxBody: Infinity })
+
+  t.is(res.statusCode, 404)
+  t.is(res.body, undefined)
+})
+
+for (const body of [{ foo: 'bar' }, 'héllo']) {
+  test(`an afterResponse hook keeps its ${typeof body} body`, async t => {
+    const url = await createTestServer(t, (req, res) => sendPayload(res))
+
+    const res = await reachableUrl(url, {
+      hooks: {
+        afterResponse: [
+          response => {
+            response.body = body
+            return response
+          }
+        ]
+      }
+    })
+
+    t.is(res.statusCode, 200)
+    t.is(res.body, body)
+  })
+}
+
+test('a null timeout is no timeout', async t => {
+  const url = await createTestServer(t, (req, res) => sendPayload(res))
+
+  const res = await reachableUrl(url, { timeout: null })
+
+  t.is(res.statusCode, 200)
 })
 
 test('invalid got options resolve as not found', async t => {

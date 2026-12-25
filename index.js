@@ -47,7 +47,7 @@ const numericTimeout = limit => typeof limit === 'number' && !Number.isNaN(limit
 
 const toTimeout = timeout => {
   if (typeof timeout === 'number') timeout = { request: timeout }
-  if (typeof timeout !== 'object' || timeout === null) return timeout
+  if (typeof timeout !== 'object' || timeout === null) return timeout ?? undefined
   return Object.fromEntries(Object.entries(timeout).filter(([, value]) => !Number.isNaN(value)))
 }
 
@@ -64,6 +64,8 @@ const toGotOptions = opts => {
   return {
     ...opts,
     timeout,
+    responseType: 'buffer',
+    resolveBodyOnly: false,
     retry: { ...retry, maxRetryAfter: retry?.maxRetryAfter ?? retryAfterLimit(timeout) }
   }
 }
@@ -82,13 +84,29 @@ const stampTotal = res => {
 const needsWholeBody = ({ cache, hooks }, maxBody) =>
   Boolean(cache) || maxBody === Infinity || Boolean(hooks?.afterResponse?.length)
 
+// An `afterResponse` hook can set any body, so only the bytes got read are wrapped.
+const toBuffer = body =>
+  body instanceof Uint8Array ? Buffer.from(body.buffer, body.byteOffset, body.byteLength) : body
+
+// A retry that dies on the network leaves an error without the response that caused it.
 const download = async (url, opts, onRedirect) => {
-  const req = got(url, opts)
+  let retried
+  const keepRetried = error => {
+    retried = error.response ?? retried
+  }
+  const beforeRetry = [...(opts.hooks?.beforeRetry ?? []), keepRetried]
+  const req = got(url, { ...opts, hooks: { ...opts.hooks, beforeRetry } })
   req.on('redirect', onRedirect)
-  const response = await req.catch(error => error.response)
-  if (response?.body) response.body = Buffer.from(response.body)
+  const response = await req.catch(error => error.response ?? retried)
+  if (response) response.body = toBuffer(response.body)
   return response
 }
+
+// Uploading one of these consumes it, so sending it again would send nothing.
+const isConsumedByUpload = body =>
+  typeof body?.pipe === 'function' ||
+  typeof body?.next === 'function' ||
+  body instanceof ReadableStream
 
 const probe = (url, opts, maxBody, onRedirect) =>
   new Promise(resolve => {
@@ -120,9 +138,14 @@ const probe = (url, opts, maxBody, onRedirect) =>
         stream.on('data', keepChunk)
         stream.on('end', () => settle(Buffer.concat(chunks)))
       })
-      stream.on('retry', (retryCount, error, createRetryStream) => attempt(createRetryStream()))
+      stream.on('retry', (retryCount, error, createRetryStream) => {
+        const { body } = error.options
+        if (body === opts.body && isConsumedByUpload(body)) return resolve(response)
+        attempt(createRetryStream())
+      })
       stream.on('error', error => resolve(response ?? error.response))
-      stream.end()
+      // got ends a request that owns its body, and ending it twice fails it.
+      if (!stream.isReadonly) stream.end()
     }
 
     attempt(got.stream(url, { ...opts, throwHttpErrors: false }))
