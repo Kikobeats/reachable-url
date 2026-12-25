@@ -107,6 +107,7 @@ const probe = (url, opts, maxBody, onRedirect) =>
     const attempt = stream => {
       const chunks = []
       let read = 0
+      let sentBody
 
       const settle = body => {
         response.body = body
@@ -120,6 +121,12 @@ const probe = (url, opts, maxBody, onRedirect) =>
         if (maxBody > 0 && read >= maxBody) settle(Buffer.concat(chunks, maxBody))
       }
 
+      // Fires after the `beforeRequest` hooks, which can still set a body. got ends a
+      // request that owns one, and ending it twice fails it.
+      stream.on('request', () => {
+        sentBody = stream.options.body
+        if (!stream.isReadonly && !stream.writableEnded) stream.end()
+      })
       stream.on('redirect', onRedirect)
       stream.on('response', res => {
         response = res
@@ -131,12 +138,10 @@ const probe = (url, opts, maxBody, onRedirect) =>
       })
       stream.on('retry', (retryCount, error, createRetryStream) => {
         const { body } = error.options
-        if (body === opts.body && isConsumedByUpload(body)) return resolve(response)
+        if (body === sentBody && isConsumedByUpload(body)) return resolve(response)
         attempt(createRetryStream())
       })
       stream.on('error', error => resolve(response ?? error.response))
-      // got ends a request that owns its body, and ending it twice fails it.
-      if (!stream.isReadonly) stream.end()
     }
 
     attempt(got.stream(url, { ...opts, throwHttpErrors: false }))

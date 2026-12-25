@@ -683,6 +683,74 @@ test('a compressed body is kept as sent', async t => {
   t.is(gunzipSync(res.body).toString(), 'hello')
 })
 
+for (const maxBody of [0, Infinity]) {
+  for (const hook of ['init', 'beforeRequest']) {
+    for (const [name, createBody] of [
+      ['string', () => 'hk'],
+      ['stream', () => Readable.from(['hk'])]
+    ]) {
+      test(`a ${name} body set by ${hook} is sent with maxBody ${maxBody}`, async t => {
+        const { url, received } = await createUnavailableOnceServer(t)
+
+        await reachableUrl(url, {
+          method: 'POST',
+          timeout: 3000,
+          maxBody,
+          hooks: {
+            [hook]: [
+              options => {
+                options.body = createBody()
+              }
+            ]
+          }
+        })
+
+        t.deepEqual(received, ['hk'])
+      })
+    }
+  }
+
+  test(`a stream body set by init is not replayed with maxBody ${maxBody}`, async t => {
+    const { url, received } = await createUnavailableOnceServer(t)
+
+    const res = await reachableUrl(url, {
+      ...RETRIED_POST,
+      maxBody,
+      hooks: {
+        init: [
+          options => {
+            options.body = Readable.from(['hk'])
+          }
+        ]
+      }
+    })
+
+    t.is(res.statusCode, 503)
+    t.deepEqual(received, ['hk'])
+  })
+
+  for (const status of [302, 307]) {
+    test(`a POST without a body follows a ${status} with maxBody ${maxBody}`, async t => {
+      const requested = []
+      const url = await createTestServer(t, (req, res) => {
+        requested.push(`${req.method} ${req.url}`)
+        if (req.url === '/') return res.writeHead(status, { location: '/final' }).end()
+        sendPayload(res)
+      })
+
+      const res = await reachableUrl(url, {
+        method: 'POST',
+        methodRewriting: false,
+        timeout: 3000,
+        maxBody
+      })
+
+      t.is(res.statusCode, 200)
+      t.deepEqual(requested, ['POST /', 'POST /final'])
+    })
+  }
+}
+
 test('a null timeout is no timeout', async t => {
   const url = await createTestServer(t, (req, res) => sendPayload(res))
 
