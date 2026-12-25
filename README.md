@@ -67,7 +67,7 @@ const response = await reachableUrl('https://example.com/video.mp4', { cache })
 response.body // => the whole entity, so it can be cached
 ```
 
-`hooks.afterResponse` keeps the whole body as well, since the hooks receive a response that has been read. An `init` hook that adds `cache` or `afterResponse` counts too, and runs twice for that request.
+`hooks.afterResponse` keeps the whole body as well, since the hooks receive a response that has been read. So does `hooks.init`, since it can add either of the two.
 
 #### returns
 

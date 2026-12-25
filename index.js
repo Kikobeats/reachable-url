@@ -72,9 +72,13 @@ const toGotOptions = opts => {
 const withoutRange = opts => ({ ...opts, headers: { ...opts.headers, Range: undefined } })
 
 // A cache entry is written on `end`, `maxBody: Infinity` asked for the entity,
-// and got runs `afterResponse` hooks over a body it has read, so none can be cut.
+// got runs `afterResponse` hooks over a body it has read, and an `init` hook can
+// add either of those, so none can be cut.
 const needsWholeBody = ({ cache, hooks }, maxBody) =>
-  Boolean(cache) || maxBody === Infinity || Boolean(hooks?.afterResponse?.length)
+  Boolean(cache) ||
+  maxBody === Infinity ||
+  Boolean(hooks?.afterResponse?.length) ||
+  Boolean(hooks?.init?.length)
 
 const toBuffer = body =>
   body instanceof Uint8Array ? Buffer.from(body.buffer, body.byteOffset, body.byteLength) : body
@@ -141,13 +145,7 @@ const probe = (url, opts, maxBody, onRedirect) =>
       stream.on('error', error => resolve(response ?? error.response))
     }
 
-    const stream = got.stream(url, { ...opts, throwHttpErrors: false })
-    // got has run the `init` hooks by now, and they can add what needs the whole body.
-    if (needsWholeBody(stream.options, maxBody)) {
-      stream.destroy()
-      return resolve(download(url, opts, onRedirect))
-    }
-    attempt(stream)
+    attempt(got.stream(url, { ...opts, throwHttpErrors: false }))
   })
 
 // The count reaches `Buffer.concat` inside a stream callback, where a throw is

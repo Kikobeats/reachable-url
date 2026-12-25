@@ -797,6 +797,25 @@ for (const maxBody of [0, 1024]) {
   })
 }
 
+test('a stream body is sent when init adds cache', async t => {
+  const { url, received } = await createUnavailableOnceServer(t)
+
+  await reachableUrl(url, {
+    method: 'POST',
+    timeout: 3000,
+    body: Readable.from(['hi']),
+    hooks: {
+      init: [
+        options => {
+          options.cache = new Map()
+        }
+      ]
+    }
+  })
+
+  t.deepEqual(received, ['hi'])
+})
+
 test('a fresh iterator set before a retry is not replayed on the next one', async t => {
   const received = []
   const url = await createTestServer(t, (req, res) => {
