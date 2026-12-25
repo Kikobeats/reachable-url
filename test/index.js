@@ -1,6 +1,8 @@
 'use strict'
 
+const { once } = require('events')
 const { Agent, createServer } = require('http')
+const { setTimeout: setTimeoutAsync } = require('timers/promises')
 const { URL } = require('url')
 const { promisify } = require('util')
 const { createGzip } = require('zlib')
@@ -304,12 +306,16 @@ test('abort the download when the server ignores Range', async t => {
 
 test('abort the download after a retry strips Range', async t => {
   let hits = 0
+  const ranges = []
   const url = await createTestServer(t, (req, res) => {
+    ranges.push(req.headers.range)
     if (++hits === 1) return res.writeHead(500, { 'content-type': 'text/plain' }).end('error')
     sendPayload(res)
   })
 
   const res = await reachableUrl(url)
+
+  t.deepEqual(ranges, ['bytes=0-0', undefined])
 
   t.is(res.statusCode, 200)
   t.true(isReachable(res))
@@ -394,6 +400,119 @@ test('abort the download on a 413 got will not retry', async t => {
   t.is(res.body, undefined)
 })
 
+const MEGABYTE = 1024 * 1024
+
+const createEndlessServer = async t => {
+  const sent = { bytes: 0 }
+  const url = await createTestServer(t, async (req, res) => {
+    res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': 100 * MEGABYTE })
+    const chunk = Buffer.alloc(64 * 1024, 'x')
+    while (!res.destroyed && sent.bytes < 100 * MEGABYTE) {
+      sent.bytes += chunk.length
+      if (!res.write(chunk)) await Promise.race([once(res, 'drain'), once(res, 'close')])
+    }
+    res.end()
+  })
+  return { url, sent }
+}
+
+for (const maxBody of [0, 1, 1024]) {
+  test(`a 100MB response is cut early with maxBody ${maxBody}`, async t => {
+    const { url, sent } = await createEndlessServer(t)
+
+    const res = await reachableUrl(url, { maxBody })
+    await setTimeoutAsync(100)
+
+    t.is(res.statusCode, 200)
+    t.is(res.body?.length ?? 0, maxBody)
+    t.true(sent.bytes < 20 * MEGABYTE, `server sent ${sent.bytes} bytes`)
+  })
+}
+
+test('a retry after a redirect continues from the redirected url', async t => {
+  const requested = []
+  const url = await createTestServer(t, (req, res) => {
+    requested.push(req.url)
+    if (req.url === '/') return res.writeHead(302, { location: '/final' }).end()
+    if (requested.length === 2) return res.writeHead(503).end()
+    sendPayload(res)
+  })
+
+  const res = await reachableUrl(url)
+
+  t.is(res.statusCode, 200)
+  t.deepEqual(requested, ['/', '/final', '/final'])
+  t.deepEqual(res.redirectStatusCodes, [302])
+  t.is(res.redirectUrls.length, 1)
+})
+
+test('a method that can have a body is sent without one', async t => {
+  const methods = []
+  const url = await createTestServer(t, (req, res) => {
+    methods.push(req.method)
+    sendPayload(res)
+  })
+
+  const res = await reachableUrl(url, { method: 'POST', timeout: 1000 })
+
+  t.is(res.statusCode, 200)
+  t.deepEqual(methods, ['POST'])
+})
+
+test('a retried method that can have a body is sent again', async t => {
+  let hits = 0
+  const url = await createTestServer(t, (req, res) => {
+    if (++hits === 1) return res.writeHead(503).end()
+    sendPayload(res)
+  })
+
+  const res = await reachableUrl(url, {
+    method: 'POST',
+    timeout: 3000,
+    retry: { methods: ['POST'] }
+  })
+
+  t.is(res.statusCode, 200)
+  t.is(hits, 2)
+})
+
+test('a payload is sent', async t => {
+  let received = ''
+  const url = await createTestServer(t, (req, res) => {
+    req.on('data', chunk => (received += chunk))
+    req.on('end', () => sendPayload(res))
+  })
+
+  const res = await reachableUrl(url, { method: 'POST', json: { foo: 'bar' }, timeout: 1000 })
+
+  t.is(res.statusCode, 200)
+  t.is(received, '{"foo":"bar"}')
+})
+
+test('invalid got options resolve as not found', async t => {
+  const res = await reachableUrl('https://example.com', { timeout: 'soon' })
+
+  t.is(res.statusCode, 404)
+})
+
+test('afterResponse hooks run when the server ignores Range', async t => {
+  const url = await createTestServer(t, (req, res) => sendPayload(res))
+  let seen
+
+  await reachableUrl(url, {
+    hooks: {
+      afterResponse: [
+        response => {
+          seen = response.body.length
+          return response
+        }
+      ]
+    }
+  })
+
+  t.is(seen, LARGE_PAYLOAD.length)
+})
+
 test('maxBody keeps the first bytes of an ignored Range', async t => {
   const url = await createTestServer(t, (req, res) => sendPayload(res))
 
@@ -452,27 +571,6 @@ test('maxBody above the range keeps the whole body and drops the Range header', 
 
   await reachableUrl(url)
   t.is(range, 'bytes=0-0')
-})
-
-test('reject an unpatched cacheable-request', t => {
-  const error = t.throws(
-    () => reachableUrl.assertCacheSupport(() => ({ name: 'cacheable-request' })),
-    { instanceOf: TypeError }
-  )
-  t.regex(error.message, /@kikobeats\/cacheable-request/)
-})
-
-test('the installed cacheable-request is patched', t => {
-  t.is(reachableUrl.loadCacheableRequestManifest().name, '@kikobeats/cacheable-request')
-  t.notThrows(() => reachableUrl.assertCacheSupport())
-})
-
-test('an unresolvable cacheable-request is not rejected', t => {
-  t.notThrows(() =>
-    reachableUrl.assertCacheSupport(() => {
-      throw new Error('Cannot find module')
-    })
-  )
 })
 
 test('handle DNS errors', async t => {
@@ -565,7 +663,7 @@ test('a retry-after date beyond the timeout answers the status without retrying'
 })
 
 test('a retry-after within the timeout is retried', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { timeout: 4000 }), 3000)
 
@@ -601,7 +699,7 @@ test('a retry-after beyond the timeout on a hanging body answers the status', as
 })
 
 test('a retry-after within a request timeout object is retried', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { timeout: { request: 4000 } }), 3000)
 
@@ -610,7 +708,7 @@ test('a retry-after within a request timeout object is retried', async t => {
 })
 
 test('a retry-after within a connect timeout is retried', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { timeout: { connect: 4000 } }), 3000)
 
@@ -655,7 +753,7 @@ test('a NaN connect timeout does not discard the request cap', async t => {
 })
 
 test('a NaN connect timeout still retries inside the request cap', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(
     reachableUrl(url, { timeout: { request: 4000, connect: NaN } }),
@@ -673,7 +771,7 @@ test('a zero connect timeout caps retry-after when request is longer', async t =
     res.writeHead(hits === 1 ? 503 : 200, {
       'content-type': 'text/plain',
       'content-length': 1,
-      'retry-after': '0.05'
+      'retry-after': '1'
     })
     res.end('x')
   })
@@ -688,7 +786,7 @@ test('a zero connect timeout caps retry-after when request is longer', async t =
 })
 
 test('an explicit maxRetryAfter of 0 is not replaced by the timeout', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(
     reachableUrl(url, { timeout: 4000, retry: { maxRetryAfter: 0 } }),
@@ -700,7 +798,7 @@ test('an explicit maxRetryAfter of 0 is not replaced by the timeout', async t =>
 })
 
 test('an explicit maxRetryAfter allows a retry when no timeout is set', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { retry: { maxRetryAfter: 4000 } }), 3000)
 
@@ -709,7 +807,7 @@ test('an explicit maxRetryAfter allows a retry when no timeout is set', async t 
 })
 
 test('a numeric retry limit of 0 does not retry', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { timeout: 4000, retry: 0 }), 3000)
 
@@ -718,7 +816,7 @@ test('a numeric retry limit of 0 does not retry', async t => {
 })
 
 test('a numeric retry limit still retries within the timeout', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { timeout: 4000, retry: 2 }), 3000)
 
@@ -727,7 +825,7 @@ test('a numeric retry limit still retries within the timeout', async t => {
 })
 
 test('a retry limit of 0 in an options object does not retry', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { timeout: 4000, retry: { limit: 0 } }), 3000)
 
@@ -736,7 +834,7 @@ test('a retry limit of 0 in an options object does not retry', async t => {
 })
 
 test('an empty retry methods list does not retry', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(
     reachableUrl(url, { timeout: 4000, retry: { methods: [] } }),
@@ -748,7 +846,7 @@ test('an empty retry methods list does not retry', async t => {
 })
 
 test('an empty retry statusCodes list does not retry', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(
     reachableUrl(url, { timeout: 4000, retry: { statusCodes: [] } }),
@@ -760,7 +858,7 @@ test('an empty retry statusCodes list does not retry', async t => {
 })
 
 test('a calculateDelay that returns 0 does not retry', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(
     reachableUrl(url, { timeout: 4000, retry: { calculateDelay: () => 0 } }),

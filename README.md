@@ -33,7 +33,9 @@ The target URL to be resolved.
 
 #### options
 
-Same as [got#options](https://github.com/sindresorhus/got#goturl-options), plus:
+Same as [got 16 options](https://github.com/sindresorhus/got#documentation). `timeout` and `retry` also accept a number, for `timeout.request` and `retry.limit`. An option got does not know resolves as a `404`, so check the names when upgrading.
+
+Plus:
 
 ##### maxBody
 
@@ -65,7 +67,7 @@ const response = await reachableUrl('https://example.com/video.mp4', { cache })
 response.body // => the whole entity, so it can be cached
 ```
 
-`cache` needs [@kikobeats/cacheable-request](https://github.com/Kikobeats/cacheable-request): upstream [cacheable-request](https://github.com/jaredwray/cacheable/tree/main/packages/cacheable-request) never settles when the origin keeps the connection alive, and no timeout recovers from it. [@kikobeats/got](https://github.com/Kikobeats/got) depends on the fork since 11.8.9, so it works without any configuration. If something in your dependency tree still resolves the upstream package, passing `cache` throws instead of hanging.
+`hooks.afterResponse` keeps the whole body as well, since the hooks receive a response that has been read.
 
 #### returns
 

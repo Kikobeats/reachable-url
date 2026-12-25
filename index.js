@@ -4,16 +4,16 @@ const { URL } = require('url')
 
 const RANGE_LENGTH = 1
 
-const got = require('@kikobeats/got').extend({
+const got = require('got').default.extend({
   decompress: false,
   responseType: 'buffer',
-  retry: 1,
+  retry: { limit: 1 },
   headers: {
     Range: `bytes=0-${RANGE_LENGTH - 1}`
   },
   hooks: {
     beforeRetry: [
-      options => {
+      ({ options }) => {
         delete options.headers.range
       }
     ]
@@ -27,28 +27,6 @@ const toResponse = response => ({
   ...response,
   headers: { ...response?.headers }
 })
-
-const CACHE_ERROR = `The \`cache\` option needs @kikobeats/cacheable-request.
-
-@kikobeats/got resolved the unpatched cacheable-request@7, which never settles
-when the origin keeps the connection alive, and no timeout recovers from it.
-Upgrade @kikobeats/got to 11.8.9 or later, which depends on the patched fork.`
-
-const loadCacheableRequestManifest = () =>
-  require(require.resolve('cacheable-request/package.json', {
-    paths: [require.resolve('@kikobeats/got')]
-  }))
-
-// The override is an alias, which keeps the real package name, so the manifest says
-// which one got resolved. Only a positive match rejects: the lookup can legitimately
-// fail under a bundler, and refusing to run then is worse than missing the warning.
-const assertCacheSupport = (load = loadCacheableRequestManifest) => {
-  let name
-  try {
-    name = load().name
-  } catch {}
-  if (name === 'cacheable-request') throw new TypeError(CACHE_ERROR)
-}
 
 const honoredRange = res =>
   res.statusCode === 206 && Number(res.headers['content-length']) <= RANGE_LENGTH
@@ -64,86 +42,91 @@ const willRetry = res => {
   )
 }
 
-// got derives `maxRetryAfter` once, when options are normalized: the lesser of the
-// numeric `request` and `connect` timeouts, or Infinity when both are absent.
-// `extend` above did that without a timeout and froze Infinity, so a 503 with
-// `retry-after: 3600` slept an hour. Derive the same cap on each call, and use 0
-// when neither timeout is set so a missing timeout does not wait.
-// got's `is.number` rejects `NaN`. Keeping it makes `Math.min` return `NaN`, and
-// `retryAfter > NaN` never caps the wait, so a NaN connect beside a real request
-// timeout sleeps out `retry-after`. The same value must not reach got either:
-// `setTimeout(NaN)` runs in 1ms and can spend the only retry before `retry-after`.
+// A NaN limit makes `Math.min` return NaN, and no `retry-after` is longer than NaN.
 const numericTimeout = limit => typeof limit === 'number' && !Number.isNaN(limit)
 
-const timeoutWithoutNaN = timeout => {
+const toTimeout = timeout => {
+  if (typeof timeout === 'number') timeout = { request: timeout }
   if (typeof timeout !== 'object' || timeout === null) return timeout
-  const entries = Object.entries(timeout).filter(([, value]) => !Number.isNaN(value))
-  return entries.length === Object.keys(timeout).length ? timeout : Object.fromEntries(entries)
+  return Object.fromEntries(Object.entries(timeout).filter(([, value]) => !Number.isNaN(value)))
 }
 
+// got caps `retry-after` at the `request` timeout, and does not cap it without
+// one: a 503 with `retry-after: 3600` would sleep an hour.
 const retryAfterLimit = timeout => {
-  const limits = (
-    typeof timeout === 'number' ? [timeout] : [timeout?.request, timeout?.connect]
-  ).filter(numericTimeout)
+  const limits = [timeout?.request, timeout?.connect].filter(numericTimeout)
   return limits.length === 0 ? 0 : Math.min(...limits)
 }
 
-const withRetryAfterCap = opts => {
-  const timeout = timeoutWithoutNaN(opts.timeout)
-  const base = timeout === opts.timeout ? opts : { ...opts, timeout }
-  const retry = typeof base.retry === 'number' ? { limit: base.retry } : { ...base.retry }
-  if (retry.maxRetryAfter !== undefined) return base
-  return { ...base, retry: { ...retry, maxRetryAfter: retryAfterLimit(timeout) } }
+const toGotOptions = opts => {
+  const timeout = toTimeout(opts.timeout)
+  const retry = typeof opts.retry === 'number' ? { limit: opts.retry } : opts.retry
+  return {
+    ...opts,
+    timeout,
+    retry: { ...retry, maxRetryAfter: retry?.maxRetryAfter ?? retryAfterLimit(timeout) }
+  }
 }
-
-// `responseType: 'buffer'` would read the whole entity a server sent despite
-// `Range`; the status and headers already answer reachability. A cache entry is
-// written on `end`, and `maxBody: Infinity` asked for the entity, so both keep
-// the body. A retryable status still has to become a retryable error: canceling
-// the promise would skip the retry, so the unread body is destroyed instead
-// and got sees ECONNRESET.
-const shouldAbortDownload = (res, maxBody) =>
-  maxBody !== Infinity && !res.request.options.cache && !honoredRange(res)
 
 // Asking for a range while wanting more of the body than it holds is
 // contradictory: a server honoring it would answer with that one byte.
 const withoutRange = opts => ({ ...opts, headers: { ...opts.headers, Range: undefined } })
 
 const stampTotal = res => {
-  // `phases.total` is filled on `end`, which a cancelled request never emits,
-  // and the timer does not record the cancel either.
+  // `phases.total` is filled on `end`, which a cut download never emits.
   res.timings.phases.total = Date.now() - res.timings.start
 }
 
-const cancelDownload = (req, res) => {
-  stampTotal(res)
-  req.cancel()
+// A cache entry is written on `end`, `maxBody: Infinity` asked for the entity,
+// and got runs `afterResponse` hooks over a body it has read, so none can be cut.
+const needsWholeBody = ({ cache, hooks }, maxBody) =>
+  Boolean(cache) || maxBody === Infinity || Boolean(hooks?.afterResponse?.length)
+
+const download = async (url, opts, onRedirect) => {
+  const req = got(url, opts)
+  req.on('redirect', onRedirect)
+  const response = await req.catch(error => error.response)
+  if (response?.body) response.body = Buffer.from(response.body)
+  return response
 }
 
-// Destroying the IncomingMessage (not the promise) lets got treat the attempt
-// as ECONNRESET and retry. `req.cancel()` would reject with CancelError.
-const abortBodyForRetry = res => {
-  stampTotal(res)
-  res.destroy()
-}
+const probe = (url, opts, maxBody, onRedirect) =>
+  new Promise(resolve => {
+    let response
 
-const keepFirstBytes = (req, res, maxBody) => {
-  const chunks = []
-  let read = 0
-  // The cancel is not immediate, so chunks already in flight keep arriving.
-  const onData = chunk => {
-    // On an error got calls `setEncoding` on the response and drains it, so the
-    // rest of a decompressing body arrives as text. The request is failing, and
-    // `Buffer.concat` would throw inside got's drain, leaving it never settled.
-    if (typeof chunk === 'string') return res.off('data', onData)
-    chunks.push(chunk)
-    if ((read += chunk.length) < maxBody) return
-    res.off('data', onData)
-    res.body = Buffer.concat(chunks, maxBody)
-    cancelDownload(req, res)
-  }
-  res.on('data', onData)
-}
+    const attempt = stream => {
+      const chunks = []
+      let read = 0
+
+      const settle = body => {
+        if (body !== undefined) response.body = body
+        else stampTotal(response)
+        resolve(response)
+        stream.destroy()
+      }
+
+      const keepChunk = chunk => {
+        chunks.push(chunk)
+        read += chunk.length
+        if (maxBody > 0 && read >= maxBody) settle(Buffer.concat(chunks, maxBody))
+      }
+
+      stream.on('redirect', onRedirect)
+      stream.on('response', res => {
+        response = res
+        // The error the cut raises is what got retries, without reading the body.
+        if (willRetry(res)) return res.destroy()
+        if (maxBody === 0 && !honoredRange(res)) return settle()
+        stream.on('data', keepChunk)
+        stream.on('end', () => settle(Buffer.concat(chunks)))
+      })
+      stream.on('retry', (retryCount, error, createRetryStream) => attempt(createRetryStream()))
+      stream.on('error', error => resolve(response ?? error.response))
+      stream.end()
+    }
+
+    attempt(got.stream(url, { ...opts, throwHttpErrors: false }))
+  }).catch(() => undefined)
 
 // The count reaches `Buffer.concat` inside a stream callback, where a throw is
 // uncatchable, so a value it cannot take is refused before the socket opens.
@@ -154,39 +137,22 @@ const assertMaxBody = maxBody => {
 
 const reachableUrl = async (url, { maxBody = 0, ...opts } = {}) => {
   assertMaxBody(maxBody)
-  if (opts.cache) assertCacheSupport()
   const followRedirect = opts.followRedirect ?? got.defaults.options.followRedirect
-  const requestOpts = withRetryAfterCap(opts)
-  const req = got(url, maxBody > RANGE_LENGTH ? withoutRange(requestOpts) : requestOpts)
+  const gotOpts = toGotOptions(opts)
+  const requestOpts = maxBody > RANGE_LENGTH ? withoutRange(gotOpts) : gotOpts
 
   const redirectStatusCodes = []
   const redirectUrls = []
-  let response
-
-  req.on('response', res => {
-    response = res
-    if (!shouldAbortDownload(res, maxBody)) return
-    if (willRetry(res)) return abortBodyForRetry(res)
-    if (maxBody === 0) return cancelDownload(req, res)
-    keepFirstBytes(req, res, maxBody)
-  })
-
-  req.on('redirect', res => {
+  const onRedirect = (updatedOptions, res) => {
     redirectUrls.push(res.url)
     redirectStatusCodes.push(res.statusCode)
-  })
-
-  // An `afterResponse` retry resolves with the final response without emitting
-  // another outer `response` event, so the promise result supersedes the
-  // listener's. The error carries one when nothing else did, as MaxRedirects does.
-  let errorResponse
-  try {
-    response = await req
-  } catch (error) {
-    errorResponse = error.response
   }
 
-  const resolvedResponse = toResponse(response ?? errorResponse)
+  const response = needsWholeBody(opts, maxBody)
+    ? await download(url, requestOpts, onRedirect)
+    : await probe(url, requestOpts, maxBody, onRedirect)
+
+  const resolvedResponse = toResponse(response)
 
   // A satisfied range stands for the whole entity only when the total size is
   // known. `bytes 0-0/*` (or any non-numeric total) must not become
@@ -224,5 +190,3 @@ module.exports = async (url, opts) => {
 }
 
 module.exports.isReachable = isReachable
-module.exports.assertCacheSupport = assertCacheSupport
-module.exports.loadCacheableRequestManifest = loadCacheableRequestManifest
