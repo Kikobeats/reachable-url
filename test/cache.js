@@ -77,8 +77,8 @@ test('2xx', async t => {
   t.is(cache.size, 1)
 })
 
-// Keep-alive is deliberate: upstream cacheable-request hangs on a cached request
-// to a persistent connection, which is what the pnpm override exists to fix.
+// Keep-alive is deliberate: cacheable-request 7 hung on a cached request to a
+// persistent connection.
 test('static asset', async t => {
   const url = await createAssetServer(t, {
     body: 'x'.repeat(1024),

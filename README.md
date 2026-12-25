@@ -33,7 +33,9 @@ The target URL to be resolved.
 
 #### options
 
-Same as [got#options](https://github.com/sindresorhus/got#goturl-options), plus:
+Same as [got 16 options](https://github.com/sindresorhus/got#documentation). `timeout` and `retry` also accept a number, for `timeout.request` and `retry.limit`. An option got does not know resolves as a `404`, so check the names when upgrading. Downloaded bytes come as a `Buffer`, so `responseType` and `resolveBodyOnly` have no effect. `body` is `undefined` when none was downloaded, and whatever an `afterResponse` hook sets is kept, except that a `Uint8Array` is returned as a `Buffer`. `rawBody` is only set when the whole body was asked for, by `cache`, `maxBody: Infinity`, `hooks.afterResponse` or `hooks.init`. A stream or iterator request body can be sent once, so it is only retried when a `beforeRetry` hook sets a new one.
+
+Plus:
 
 ##### maxBody
 
@@ -65,7 +67,7 @@ const response = await reachableUrl('https://example.com/video.mp4', { cache })
 response.body // => the whole entity, so it can be cached
 ```
 
-`cache` needs [@kikobeats/cacheable-request](https://github.com/Kikobeats/cacheable-request): upstream [cacheable-request](https://github.com/jaredwray/cacheable/tree/main/packages/cacheable-request) never settles when the origin keeps the connection alive, and no timeout recovers from it. [@kikobeats/got](https://github.com/Kikobeats/got) depends on the fork since 11.8.9, so it works without any configuration. If something in your dependency tree still resolves the upstream package, passing `cache` throws instead of hanging.
+`hooks.afterResponse` keeps the whole body as well, since the hooks receive a response that has been read. So does `hooks.init`, since it can add either of the two. Whole means everything the server sends: the default `Range` still applies unless `maxBody` is greater than `1`, so a server that honors it answers with one byte.
 
 #### returns
 

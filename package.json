@@ -30,12 +30,11 @@
     "url"
   ],
   "dependencies": {
-    "@kikobeats/got": "~11.8.9"
+    "got": "~16.3.2"
   },
   "devDependencies": {
     "@commitlint/cli": "latest",
     "@commitlint/config-conventional": "latest",
-    "@kikobeats/cacheable-request": "latest",
     "async-listen": "latest",
     "ava": "latest",
     "c8": "latest",
@@ -50,7 +49,7 @@
     "standard-version": "latest"
   },
   "engines": {
-    "node": ">= 18"
+    "node": ">= 22.12"
   },
   "files": [
     "index.js"

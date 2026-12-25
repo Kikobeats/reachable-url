@@ -1,9 +1,12 @@
 'use strict'
 
+const { once } = require('events')
 const { Agent, createServer } = require('http')
+const { setTimeout: setTimeoutAsync } = require('timers/promises')
+const { Readable } = require('stream')
 const { URL } = require('url')
 const { promisify } = require('util')
-const { createGzip } = require('zlib')
+const { createGzip, gzipSync, gunzipSync } = require('zlib')
 
 const { default: listen } = require('async-listen')
 const test = require('ava').default
@@ -304,12 +307,16 @@ test('abort the download when the server ignores Range', async t => {
 
 test('abort the download after a retry strips Range', async t => {
   let hits = 0
+  const ranges = []
   const url = await createTestServer(t, (req, res) => {
+    ranges.push(req.headers.range)
     if (++hits === 1) return res.writeHead(500, { 'content-type': 'text/plain' }).end('error')
     sendPayload(res)
   })
 
   const res = await reachableUrl(url)
+
+  t.deepEqual(ranges, ['bytes=0-0', undefined])
 
   t.is(res.statusCode, 200)
   t.true(isReachable(res))
@@ -394,6 +401,514 @@ test('abort the download on a 413 got will not retry', async t => {
   t.is(res.body, undefined)
 })
 
+const MEGABYTE = 1024 * 1024
+
+const RETRIED_POST = { method: 'POST', timeout: 3000, retry: { methods: ['POST'] } }
+
+const createUnavailableOnceServer = async t => {
+  const received = []
+  const url = await createTestServer(t, (req, res) => {
+    let body = ''
+    req.on('data', chunk => (body += chunk))
+    req.on('end', () => {
+      received.push(body)
+      res.writeHead(received.length === 1 ? 503 : 200).end('ok')
+    })
+  })
+  return { url, received }
+}
+
+const createEndlessServer = async t => {
+  const sent = { bytes: 0 }
+  const url = await createTestServer(t, async (req, res) => {
+    res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': 100 * MEGABYTE })
+    const chunk = Buffer.alloc(64 * 1024, 'x')
+    while (!res.destroyed && sent.bytes < 100 * MEGABYTE) {
+      sent.bytes += chunk.length
+      if (!res.write(chunk)) await Promise.race([once(res, 'drain'), once(res, 'close')])
+    }
+    res.end()
+  })
+  return { url, sent }
+}
+
+for (const maxBody of [0, 1, 1024]) {
+  test(`a 100MB response is cut early with maxBody ${maxBody}`, async t => {
+    const { url, sent } = await createEndlessServer(t)
+
+    const res = await reachableUrl(url, { maxBody })
+    await setTimeoutAsync(100)
+
+    t.is(res.statusCode, 200)
+    t.is(res.body?.length ?? 0, maxBody)
+    t.true(sent.bytes < 20 * MEGABYTE, `server sent ${sent.bytes} bytes`)
+  })
+}
+
+test('a retry after a redirect continues from the redirected url', async t => {
+  const requested = []
+  const url = await createTestServer(t, (req, res) => {
+    requested.push(req.url)
+    if (req.url === '/') return res.writeHead(302, { location: '/final' }).end()
+    if (requested.length === 2) return res.writeHead(503).end()
+    sendPayload(res)
+  })
+
+  const res = await reachableUrl(url)
+
+  t.is(res.statusCode, 200)
+  t.deepEqual(requested, ['/', '/final', '/final'])
+  t.deepEqual(res.redirectStatusCodes, [302])
+  t.is(res.redirectUrls.length, 1)
+})
+
+test('a method that can have a body is sent without one', async t => {
+  const methods = []
+  const url = await createTestServer(t, (req, res) => {
+    methods.push(req.method)
+    sendPayload(res)
+  })
+
+  const res = await reachableUrl(url, { method: 'POST', timeout: 1000 })
+
+  t.is(res.statusCode, 200)
+  t.deepEqual(methods, ['POST'])
+})
+
+test('a retried method that can have a body is sent again', async t => {
+  let hits = 0
+  const url = await createTestServer(t, (req, res) => {
+    if (++hits === 1) return res.writeHead(503).end()
+    sendPayload(res)
+  })
+
+  const res = await reachableUrl(url, {
+    method: 'POST',
+    timeout: 3000,
+    retry: { methods: ['POST'] }
+  })
+
+  t.is(res.statusCode, 200)
+  t.is(hits, 2)
+})
+
+test('a payload is sent', async t => {
+  let received = ''
+  const url = await createTestServer(t, (req, res) => {
+    req.on('data', chunk => (received += chunk))
+    req.on('end', () => sendPayload(res))
+  })
+
+  const res = await reachableUrl(url, { method: 'POST', json: { foo: 'bar' }, timeout: 1000 })
+
+  t.is(res.statusCode, 200)
+  t.is(received, '{"foo":"bar"}')
+})
+
+for (const maxBody of [0, Infinity]) {
+  for (const [name, createBody] of [
+    ['stream', () => Readable.from(['hi'])],
+    ['web stream', () => new Blob(['hi']).stream()],
+    ['generator', () => ['hi'].values()]
+  ]) {
+    test(`a ${name} body is sent once with maxBody ${maxBody}`, async t => {
+      const { url, received } = await createUnavailableOnceServer(t)
+
+      const res = await reachableUrl(url, { ...RETRIED_POST, maxBody, body: createBody() })
+
+      t.is(res.statusCode, 503)
+      t.deepEqual(received, ['hi'])
+    })
+  }
+
+  test(`a fresh stream set before a retry is sent with maxBody ${maxBody}`, async t => {
+    const { url, received } = await createUnavailableOnceServer(t)
+
+    const res = await reachableUrl(url, {
+      ...RETRIED_POST,
+      maxBody,
+      body: Readable.from(['hi']),
+      hooks: {
+        beforeRetry: [
+          ({ options }) => {
+            options.body = Readable.from(['again'])
+          }
+        ]
+      }
+    })
+
+    t.is(res.statusCode, 200)
+    t.deepEqual(received, ['hi', 'again'])
+  })
+
+  for (const [name, options] of [
+    ['json', { json: { foo: 'bar' } }],
+    ['form', { form: { foo: 'bar' } }],
+    ['string', { body: 'x'.repeat(MEGABYTE) }],
+    ['missing', {}]
+  ]) {
+    test(`a ${name} body is sent again on a retry with maxBody ${maxBody}`, async t => {
+      const { url, received } = await createUnavailableOnceServer(t)
+
+      const res = await reachableUrl(url, { ...RETRIED_POST, ...options, maxBody })
+
+      t.is(res.statusCode, 200)
+      t.is(received.length, 2)
+      t.is(received[1], received[0])
+      t.is(received[0].length > 0, name !== 'missing')
+    })
+  }
+
+  test(`responseType and resolveBodyOnly keep a Buffer with maxBody ${maxBody}`, async t => {
+    const url = await createTestServer(t, (req, res) => res.end('{}'))
+
+    const res = await reachableUrl(url, {
+      maxBody: maxBody || 1024,
+      responseType: 'json',
+      resolveBodyOnly: true
+    })
+
+    t.is(res.statusCode, 200)
+    t.deepEqual(res.body, Buffer.from('{}'))
+  })
+}
+
+for (const [name, createOptions] of [
+  ['a cut download', () => ({})],
+  ['a whole download', () => ({ cache: new Map() })],
+  ['a hooked retry', () => ({ cache: new Map(), hooks: { beforeRetry: [() => {}] } })]
+]) {
+  test(`a retry that dies on the network keeps the status on ${name}`, async t => {
+    const ranges = []
+    const url = await createTestServer(t, (req, res) => {
+      ranges.push(req.headers.range)
+      if (ranges.length === 1) return res.writeHead(503).end('unavailable')
+      req.socket.destroy()
+    })
+
+    const res = await reachableUrl(url, createOptions())
+
+    t.is(res.statusCode, 503)
+    t.deepEqual(ranges, ['bytes=0-0', undefined])
+  })
+}
+
+test('a user beforeRetry hook runs on a whole download', async t => {
+  const url = await createTestServer(t, (req, res) => res.writeHead(503).end())
+  let retries = 0
+
+  await reachableUrl(url, { maxBody: Infinity, hooks: { beforeRetry: [() => ++retries] } })
+
+  t.is(retries, 1)
+})
+
+test('a whole download that never gets a response resolves as not found', async t => {
+  const url = await createTestServer(t, req => req.socket.destroy())
+
+  const res = await reachableUrl(url, { maxBody: Infinity })
+
+  t.is(res.statusCode, 404)
+  t.is(res.body, undefined)
+})
+
+for (const body of [{ foo: 'bar' }, 'héllo']) {
+  test(`an afterResponse hook keeps its ${typeof body} body`, async t => {
+    const url = await createTestServer(t, (req, res) => sendPayload(res))
+
+    const res = await reachableUrl(url, {
+      hooks: {
+        afterResponse: [
+          response => {
+            response.body = body
+            return response
+          }
+        ]
+      }
+    })
+
+    t.is(res.statusCode, 200)
+    t.is(res.body, body)
+  })
+}
+
+for (const maxBody of [0, Infinity]) {
+  test(`an option got throws on resolves as not found with maxBody ${maxBody}`, async t => {
+    const res = await reachableUrl('https://example.com', { url: 'https://example.com', maxBody })
+
+    t.is(res.statusCode, 404)
+  })
+}
+
+for (const maxBody of [0, 1024]) {
+  test(`a cut download is timed with maxBody ${maxBody}`, async t => {
+    const { url } = await createEndlessServer(t)
+
+    const res = await reachableUrl(url, { maxBody })
+
+    t.true(res.timings.phases.total >= 0)
+  })
+}
+
+test('maxBody Infinity keeps the body of a retry that is declined', async t => {
+  const url = await createTestServer(t, (req, res) =>
+    res.writeHead(503, { 'retry-after': '3600' }).end('unavailable')
+  )
+
+  const res = await reachableUrl(url, { maxBody: Infinity, timeout: 3000 })
+
+  t.is(res.statusCode, 503)
+  t.is(res.body.toString(), 'unavailable')
+})
+
+test('a whole download records its redirects', async t => {
+  const url = await createTestServer(t, (req, res) => {
+    if (req.url === '/') return res.writeHead(302, { location: '/final' }).end()
+    sendPayload(res)
+  })
+
+  const res = await reachableUrl(url, { cache: new Map() })
+
+  t.deepEqual(res.redirectStatusCodes, [302])
+  t.is(res.redirectUrls.length, 1)
+})
+
+test('a compressed body is kept as sent', async t => {
+  const url = await createTestServer(t, (req, res) => {
+    res.writeHead(200, { 'content-encoding': 'gzip' })
+    res.end(gzipSync('hello'))
+  })
+
+  const res = await reachableUrl(url, { maxBody: Infinity })
+
+  t.is(gunzipSync(res.body).toString(), 'hello')
+})
+
+for (const maxBody of [0, Infinity]) {
+  for (const hook of ['init', 'beforeRequest']) {
+    for (const [name, createBody] of [
+      ['string', () => 'hk'],
+      ['stream', () => Readable.from(['hk'])]
+    ]) {
+      test(`a ${name} body set by ${hook} is sent with maxBody ${maxBody}`, async t => {
+        const { url, received } = await createUnavailableOnceServer(t)
+
+        await reachableUrl(url, {
+          method: 'POST',
+          timeout: 3000,
+          maxBody,
+          hooks: {
+            [hook]: [
+              options => {
+                options.body = createBody()
+              }
+            ]
+          }
+        })
+
+        t.deepEqual(received, ['hk'])
+      })
+    }
+  }
+
+  test(`a stream body set by init is not replayed with maxBody ${maxBody}`, async t => {
+    const { url, received } = await createUnavailableOnceServer(t)
+
+    const res = await reachableUrl(url, {
+      ...RETRIED_POST,
+      maxBody,
+      hooks: {
+        init: [
+          options => {
+            options.body = Readable.from(['hk'])
+          }
+        ]
+      }
+    })
+
+    t.is(res.statusCode, 503)
+    t.deepEqual(received, ['hk'])
+  })
+
+  for (const status of [302, 307]) {
+    test(`a POST without a body follows a ${status} with maxBody ${maxBody}`, async t => {
+      const requested = []
+      const url = await createTestServer(t, (req, res) => {
+        requested.push(`${req.method} ${req.url}`)
+        if (req.url === '/') return res.writeHead(status, { location: '/final' }).end()
+        sendPayload(res)
+      })
+
+      const res = await reachableUrl(url, {
+        method: 'POST',
+        methodRewriting: false,
+        timeout: 3000,
+        maxBody
+      })
+
+      t.is(res.statusCode, 200)
+      t.deepEqual(requested, ['POST /', 'POST /final'])
+    })
+  }
+}
+
+for (const maxBody of [0, 1024]) {
+  test(`cache added by init keeps the whole body with maxBody ${maxBody}`, async t => {
+    const url = await createTestServer(t, (req, res) => sendPayload(res))
+    const cache = new Map()
+
+    const res = await reachableUrl(url, {
+      maxBody,
+      hooks: {
+        init: [
+          options => {
+            options.cache = cache
+          }
+        ]
+      }
+    })
+
+    t.is(res.body.length, LARGE_PAYLOAD.length)
+  })
+
+  test(`an afterResponse hook added by init runs with maxBody ${maxBody}`, async t => {
+    const url = await createTestServer(t, (req, res) => sendPayload(res))
+    let seen
+
+    await reachableUrl(url, {
+      maxBody,
+      hooks: {
+        init: [
+          options => {
+            options.hooks = {
+              ...options.hooks,
+              afterResponse: [
+                response => {
+                  seen = response.body.length
+                  return response
+                }
+              ]
+            }
+          }
+        ]
+      }
+    })
+
+    t.is(seen, LARGE_PAYLOAD.length)
+  })
+}
+
+test('a stream body is sent when init adds cache', async t => {
+  const { url, received } = await createUnavailableOnceServer(t)
+
+  await reachableUrl(url, {
+    method: 'POST',
+    timeout: 3000,
+    body: Readable.from(['hi']),
+    hooks: {
+      init: [
+        options => {
+          options.cache = new Map()
+        }
+      ]
+    }
+  })
+
+  t.deepEqual(received, ['hi'])
+})
+
+test('a fresh iterator set before a retry is not replayed on the next one', async t => {
+  const received = []
+  const url = await createTestServer(t, (req, res) => {
+    let body = ''
+    req.on('data', chunk => (body += chunk))
+    req.on('end', () => {
+      received.push(body)
+      res.writeHead(503).end()
+    })
+  })
+  let replaced = false
+
+  const res = await reachableUrl(url, {
+    method: 'POST',
+    timeout: 3000,
+    retry: { methods: ['POST'], limit: 3 },
+    body: ['first'].values(),
+    hooks: {
+      beforeRetry: [
+        ({ options }) => {
+          if (replaced) return
+          replaced = true
+          options.body = ['second'].values()
+        }
+      ]
+    }
+  })
+
+  t.is(res.statusCode, 503)
+  t.deepEqual(received, ['first', 'second'])
+})
+
+test('a fresh stream set before a redirect is not replayed on a retry', async t => {
+  const received = []
+  const url = await createTestServer(t, (req, res) => {
+    let body = ''
+    req.on('data', chunk => (body += chunk))
+    req.on('end', () => {
+      received.push(body)
+      if (req.url === '/') return res.writeHead(307, { location: '/final' }).end()
+      res.writeHead(503).end()
+    })
+  })
+
+  const res = await reachableUrl(url, {
+    ...RETRIED_POST,
+    methodRewriting: false,
+    body: Readable.from(['first']),
+    hooks: {
+      beforeRedirect: [
+        options => {
+          options.body = Readable.from(['second'])
+        }
+      ]
+    }
+  })
+
+  t.is(res.statusCode, 503)
+  t.deepEqual(received, ['first', 'second'])
+})
+
+test('a null timeout is no timeout', async t => {
+  const url = await createTestServer(t, (req, res) => sendPayload(res))
+
+  const res = await reachableUrl(url, { timeout: null })
+
+  t.is(res.statusCode, 200)
+})
+
+test('invalid got options resolve as not found', async t => {
+  const res = await reachableUrl('https://example.com', { timeout: 'soon' })
+
+  t.is(res.statusCode, 404)
+})
+
+test('afterResponse hooks run when the server ignores Range', async t => {
+  const url = await createTestServer(t, (req, res) => sendPayload(res))
+  let seen
+
+  await reachableUrl(url, {
+    hooks: {
+      afterResponse: [
+        response => {
+          seen = response.body.length
+          return response
+        }
+      ]
+    }
+  })
+
+  t.is(seen, LARGE_PAYLOAD.length)
+})
+
 test('maxBody keeps the first bytes of an ignored Range', async t => {
   const url = await createTestServer(t, (req, res) => sendPayload(res))
 
@@ -452,27 +967,6 @@ test('maxBody above the range keeps the whole body and drops the Range header', 
 
   await reachableUrl(url)
   t.is(range, 'bytes=0-0')
-})
-
-test('reject an unpatched cacheable-request', t => {
-  const error = t.throws(
-    () => reachableUrl.assertCacheSupport(() => ({ name: 'cacheable-request' })),
-    { instanceOf: TypeError }
-  )
-  t.regex(error.message, /@kikobeats\/cacheable-request/)
-})
-
-test('the installed cacheable-request is patched', t => {
-  t.is(reachableUrl.loadCacheableRequestManifest().name, '@kikobeats/cacheable-request')
-  t.notThrows(() => reachableUrl.assertCacheSupport())
-})
-
-test('an unresolvable cacheable-request is not rejected', t => {
-  t.notThrows(() =>
-    reachableUrl.assertCacheSupport(() => {
-      throw new Error('Cannot find module')
-    })
-  )
 })
 
 test('handle DNS errors', async t => {
@@ -565,7 +1059,7 @@ test('a retry-after date beyond the timeout answers the status without retrying'
 })
 
 test('a retry-after within the timeout is retried', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { timeout: 4000 }), 3000)
 
@@ -601,7 +1095,7 @@ test('a retry-after beyond the timeout on a hanging body answers the status', as
 })
 
 test('a retry-after within a request timeout object is retried', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { timeout: { request: 4000 } }), 3000)
 
@@ -610,7 +1104,7 @@ test('a retry-after within a request timeout object is retried', async t => {
 })
 
 test('a retry-after within a connect timeout is retried', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { timeout: { connect: 4000 } }), 3000)
 
@@ -655,7 +1149,7 @@ test('a NaN connect timeout does not discard the request cap', async t => {
 })
 
 test('a NaN connect timeout still retries inside the request cap', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(
     reachableUrl(url, { timeout: { request: 4000, connect: NaN } }),
@@ -673,7 +1167,7 @@ test('a zero connect timeout caps retry-after when request is longer', async t =
     res.writeHead(hits === 1 ? 503 : 200, {
       'content-type': 'text/plain',
       'content-length': 1,
-      'retry-after': '0.05'
+      'retry-after': '1'
     })
     res.end('x')
   })
@@ -688,7 +1182,7 @@ test('a zero connect timeout caps retry-after when request is longer', async t =
 })
 
 test('an explicit maxRetryAfter of 0 is not replaced by the timeout', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(
     reachableUrl(url, { timeout: 4000, retry: { maxRetryAfter: 0 } }),
@@ -700,7 +1194,7 @@ test('an explicit maxRetryAfter of 0 is not replaced by the timeout', async t =>
 })
 
 test('an explicit maxRetryAfter allows a retry when no timeout is set', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { retry: { maxRetryAfter: 4000 } }), 3000)
 
@@ -709,7 +1203,7 @@ test('an explicit maxRetryAfter allows a retry when no timeout is set', async t 
 })
 
 test('a numeric retry limit of 0 does not retry', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { timeout: 4000, retry: 0 }), 3000)
 
@@ -718,7 +1212,7 @@ test('a numeric retry limit of 0 does not retry', async t => {
 })
 
 test('a numeric retry limit still retries within the timeout', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { timeout: 4000, retry: 2 }), 3000)
 
@@ -727,7 +1221,7 @@ test('a numeric retry limit still retries within the timeout', async t => {
 })
 
 test('a retry limit of 0 in an options object does not retry', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(reachableUrl(url, { timeout: 4000, retry: { limit: 0 } }), 3000)
 
@@ -736,7 +1230,7 @@ test('a retry limit of 0 in an options object does not retry', async t => {
 })
 
 test('an empty retry methods list does not retry', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(
     reachableUrl(url, { timeout: 4000, retry: { methods: [] } }),
@@ -748,7 +1242,7 @@ test('an empty retry methods list does not retry', async t => {
 })
 
 test('an empty retry statusCodes list does not retry', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(
     reachableUrl(url, { timeout: 4000, retry: { statusCodes: [] } }),
@@ -760,7 +1254,7 @@ test('an empty retry statusCodes list does not retry', async t => {
 })
 
 test('a calculateDelay that returns 0 does not retry', async t => {
-  const { url, state } = await retryAfterServer(t, '0.05')
+  const { url, state } = await retryAfterServer(t, '1')
 
   const res = await settlesWithin(
     reachableUrl(url, { timeout: 4000, retry: { calculateDelay: () => 0 } }),
