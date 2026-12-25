@@ -89,9 +89,7 @@ const download = async (url, opts, onRedirect) => {
   const beforeRetry = [...(opts.hooks?.beforeRetry ?? []), keepRetried]
   const req = got(url, { ...opts, hooks: { ...opts.hooks, beforeRetry } })
   req.on('redirect', onRedirect)
-  const response = await req.catch(error => error.response ?? retried)
-  if (response) response.body = toBuffer(response.body)
-  return response
+  return req.catch(error => error.response ?? retried)
 }
 
 // Uploading one of these consumes it, so sending it again would send nothing.
@@ -174,6 +172,7 @@ const reachableUrl = async (url, { maxBody = 0, ...opts } = {}) => {
   const response = await request.catch(() => undefined)
 
   const resolvedResponse = toResponse(response)
+  resolvedResponse.body = toBuffer(resolvedResponse.body)
 
   // A satisfied range stands for the whole entity only when the total size is
   // known. `bytes 0-0/*` (or any non-numeric total) must not become
