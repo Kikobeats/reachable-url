@@ -2,6 +2,87 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## 3.0.0 (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* needs Node.js 22.12 or later, and options follow got 16: `lookup` is now
+`dnsLookup`, `beforeRetry` hooks receive the error instead of the options, and
+`agent.http2` no longer takes an agent instance. `assertCacheSupport` and
+`loadCacheableRequestManifest` are gone, because got 16 needs no patched
+cacheable-request.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+* fix: keep request bodies, hook bodies and retried statuses on got 16
+
+A stream body failed the probe with write-after-end, and a consumed one
+was replayed empty on retry. A hook setting an object body rejected the
+call. A retry dying on the network answered 404 on a whole download.
+`timeout: null` answered 404, and `responseType` only applied to some
+reads.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+
+* fix: resolve as not found on a whole download got throws on
+
+A `url` option makes got throw synchronously, which rejected the call
+with `cache`, `maxBody: Infinity` or `afterResponse`. Drops the NaN
+check and the timing stamp got 16 makes dead, and locks the Infinity,
+redirect and compression paths with tests.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+
+* fix: end the probe request after its beforeRequest hooks
+
+A hook setting a stream body failed with write-after-end, and a stream
+body set by `init` was replayed empty on retry.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+
+* refactor: drop the redundant ended-stream guard
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+
+* docs: say the body is read as a Buffer
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+
+* refactor: wrap the body where the response always exists
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+
+* refactor: drop a comment that restates toBuffer
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+
+* fix: keep the whole body when an init hook asks for it
+
+`cache` or `afterResponse` added by `init` were missed, since the probe
+was chosen from the caller's options.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+
+* refactor: drop an unreachable options guard
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+
+* fix: keep the whole body for init hooks without restarting
+
+Destroying the probe to start a download also destroyed a stream request
+body, so nothing was sent.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+
+* docs: say when Range, rawBody and Buffer apply
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+
+### Features
+
+* move to got 16 ([#92](https://github.com/Kikobeats/reachable-url/issues/92)) ([6ae0c27](https://github.com/Kikobeats/reachable-url/commit/6ae0c274445213590a4968cfdfbf7fc61a14bd3d))
+
 ### 2.1.11 (2026-12-09)
 
 
